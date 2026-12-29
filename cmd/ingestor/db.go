@@ -80,6 +80,9 @@ type Store struct {
 	// nil for an in-memory database; use readerDB().
 	readDB *sql.DB
 
+	// compactStorage is db.compactStorage, set once at startup.
+	compactStorage bool
+
 	// plannerStatsAt is when RefreshPlannerStats last succeeded in this
 	// process, in Unix nanoseconds (0: not yet).
 	plannerStatsAt atomic.Int64
@@ -1277,13 +1280,16 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	// via nilIfEmpty.
 	hops := parsePathArray(data.PathJSON)
 	prefixIdx := s.prefixIdx.load()
-	resolvedJSON := marshalResolvedPath(resolveCertainPath(
-		hops,
-		data.FromPubkey,
-		prefixIdx,
-		&s.pathTrust,
-		byte(data.PayloadType),
-	))
+	resolvedJSON := ""
+	if !s.compactStorage {
+		resolvedJSON = marshalResolvedPath(resolveCertainPath(
+			hops,
+			data.FromPubkey,
+			prefixIdx,
+			&s.pathTrust,
+			byte(data.PayloadType),
+		))
+	}
 	// #1598: refresh last_seen from flood relay activity, not just ADVERTs.
 	// #2329: only a unique prefix proves which node transmitted. Liveness
 	// takes one of any length, pathTrust limits mapping evidence only,
@@ -1407,6 +1413,11 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 		}
 	}
 
+	obsRawHex := data.RawHex
+	if s.compactStorage {
+		obsRawHex = compactFrame(tx, txID, isNew, data.RawHex)
+	}
+
 	// Insert observation.
 	//
 	// RETURNING id: the upsert's DO UPDATE runs on every conflict, so the row
@@ -1415,7 +1426,7 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	err = tx.Stmt(s.stmtInsertObservation).QueryRow(
 		txID, observerIdx, data.Direction,
 		snr, rssi, data.Score,
-		data.PathJSON, epochTs, nilIfEmpty(data.RawHex),
+		data.PathJSON, epochTs, nilIfEmpty(obsRawHex),
 		nilIfEmpty(resolvedJSON),
 	).Scan(&obsID)
 	if err != nil {
@@ -1445,6 +1456,24 @@ func (s *Store) InsertTransmission(data *PacketData) (bool, error) {
 	s.Stats.WALCommits.Add(1)
 
 	return isNew, nil
+}
+
+// compactFrame returns the marked form of an observation's frame to store with
+// db.compactStorage: marked header and path only when the frame has payload
+// bytes that the transmission's own frame restores exactly, else the whole
+// frame unmarked (preserving genuinely truncated frames).
+func compactFrame(tx *sql.Tx, txID int64, isNew bool, rawHex string) string {
+	if isNew {
+		return packetpath.CompactFrameHex(rawHex, rawHex)
+	}
+	if n := packetpath.HeaderPrefixLen(rawHex); n == 0 || n >= len(rawHex) {
+		return rawHex
+	}
+	var packetRawHex string
+	if err := tx.QueryRow(`SELECT raw_hex FROM transmissions WHERE id = ?`, txID).Scan(&packetRawHex); err != nil {
+		return rawHex
+	}
+	return packetpath.CompactFrameHex(rawHex, packetRawHex)
 }
 
 // UpsertNode inserts or updates a node.
